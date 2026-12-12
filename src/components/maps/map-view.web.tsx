@@ -12,6 +12,9 @@ import { createRoot } from 'react-dom/client';
 import { useDepartmentMapCenter } from '@/lib/map-center';
 import { onMapboxAccessTokenChange } from '@/lib/mapbox-token';
 
+import { bindWebMapPress, createWebCameraBridge, readWebCameraChange } from './web-camera-bridge';
+import { findWebCameraDeclaration, renderReadyWebMapChildren, resolveWebCameraSettings, type WebCameraDeclaration } from './web-camera-settings';
+
 // Keep mapbox-gl on the token in use (the built-in one, or the server-supplied one once Mapbox has verified
 // it), now and on every change. The listener runs inside the token store's state change, before React
 // re-renders a map with a style that needs the new token.
@@ -171,7 +174,8 @@ interface MapViewProps {
   style?: React.CSSProperties;
   styleURL?: string;
   onDidFinishLoadingMap?: () => void;
-  onCameraChanged?: (event: { properties: { isUserInteraction: boolean } }) => void;
+  onPress?: (event: { type: 'Feature'; geometry: { type: 'Point'; coordinates: [number, number] }; properties: { screenPointX: number; screenPointY: number } }) => void;
+  onCameraChanged?: (event: { properties: { isUserInteraction: boolean; center: [number, number]; zoom: number } }) => void;
   children?: React.ReactNode;
   testID?: string;
   logoEnabled?: boolean;
@@ -194,6 +198,7 @@ export const MapView = forwardRef<any, MapViewProps>(
       style,
       styleURL = StyleURL.Street,
       onDidFinishLoadingMap,
+      onPress,
       onCameraChanged,
       children,
       testID,
@@ -209,6 +214,13 @@ export const MapView = forwardRef<any, MapViewProps>(
     },
     ref
   ) => {
+    const detachPressRef = useRef<(() => void) | null>(null);
+    const onPressRef = useRef(onPress);
+    onPressRef.current = onPress;
+    const declaredCamera = findWebCameraDeclaration(children, Camera);
+    const declaredSettings = resolveWebCameraSettings(declaredCamera ?? {});
+    const cameraCenter = initialCenter ?? declaredSettings.centerCoordinate;
+    const cameraZoom = initialZoom ?? declaredSettings.zoomLevel;
     const mapContainer = useRef<HTMLDivElement>(null);
     const map = useRef<any | null>(null);
     // The map whose style finished loading, and that style. Children render only while it is the style asked
@@ -273,16 +285,19 @@ export const MapView = forwardRef<any, MapViewProps>(
         // A map rebuilt for a style change keeps the previous map's view instead.
         const startCenter = carriedCamera
           ? carriedCamera.center
-          : initialCenter && isFinite(initialCenter[0]) && isFinite(initialCenter[1])
-            ? initialCenter
+          : cameraCenter && isFinite(cameraCenter[0]) && isFinite(cameraCenter[1])
+            ? cameraCenter
             : ([departmentCenter.longitude, departmentCenter.latitude] as [number, number]); // Department center
-        const startZoom = carriedCamera ? carriedCamera.zoom : initialZoom != null && isFinite(initialZoom) ? initialZoom : 4;
+        const startZoom = carriedCamera ? carriedCamera.zoom : cameraZoom != null && isFinite(cameraZoom) ? cameraZoom : 4;
 
         const newMap = new mapboxgl.Map({
           container: mapContainer.current,
           style: builtStyle,
           center: startCenter,
           zoom: startZoom,
+          // Match the retained Unit web adapter: avoid globe ray-casting during
+          // initial camera placement and pointer interaction; geography is unchanged.
+          projection: 'mercator',
           ...(carriedCamera ? { bearing: carriedCamera.bearing, pitch: carriedCamera.pitch } : {}),
           attributionControl: attributionEnabled,
           logoPosition: logoEnabled ? 'bottom-left' : undefined,
@@ -306,10 +321,21 @@ export const MapView = forwardRef<any, MapViewProps>(
           newMap.addControl(new mapboxgl.NavigationControl({ showCompass: true, showZoom: false }), 'top-right');
         }
 
+        const ensureMercator = () => {
+          try {
+            newMap.setProjection({ name: 'mercator' });
+          } catch {
+            // Compatibility with SDK versions without runtime projection switching.
+          }
+        };
+        newMap.on('style.load', ensureMercator);
         newMap.on('load', () => {
+          ensureMercator();
           setLoaded({ map: newMap, style: builtStyle });
           onDidFinishLoadingMap?.();
         });
+
+        detachPressRef.current = bindWebMapPress(newMap, () => onPressRef.current);
 
         newMap.on('moveend', (e: any) => {
           // mapbox-gl propagates eventData from easeTo/flyTo into the event object.
@@ -319,7 +345,8 @@ export const MapView = forwardRef<any, MapViewProps>(
           if (wasUser) {
             hasUserMovedRef.current = true;
           }
-          onCameraChanged?.({ properties: { isUserInteraction: wasUser } });
+          const cameraChange = readWebCameraChange(newMap, wasUser);
+          if (cameraChange) onCameraChanged?.(cameraChange);
         });
 
         map.current = newMap;
@@ -384,6 +411,8 @@ export const MapView = forwardRef<any, MapViewProps>(
 
       return () => {
         if (map.current) {
+          detachPressRef.current?.();
+          detachPressRef.current = null;
           const dyingMap = map.current;
 
           // A style change rebuilds the map; carry the view over to the replacement.
@@ -428,7 +457,8 @@ export const MapView = forwardRef<any, MapViewProps>(
     // has not already moved the map themselves.
     useEffect(() => {
       if (!isLoaded || !map.current) return;
-      if (initialCenter && isFinite(initialCenter[0]) && isFinite(initialCenter[1])) return;
+      if (cameraCenter && isFinite(cameraCenter[0]) && isFinite(cameraCenter[1])) return;
+      if (declaredCamera?.bounds) return;
       if (hasUserMovedRef.current) return;
 
       const center = `${departmentCenter.longitude},${departmentCenter.latitude}`;
@@ -437,7 +467,7 @@ export const MapView = forwardRef<any, MapViewProps>(
 
       // Tagged programmatic so moveend does not report this as a user interaction.
       map.current.easeTo({ center: [departmentCenter.longitude, departmentCenter.latitude], duration: 500 }, { _programmatic: true });
-    }, [isLoaded, initialCenter, departmentCenter.longitude, departmentCenter.latitude]);
+    }, [isLoaded, cameraCenter, declaredCamera?.bounds, departmentCenter.longitude, departmentCenter.latitude]);
 
     // Keep the map canvas in sync with container size changes.
     useEffect(() => {
@@ -474,7 +504,7 @@ export const MapView = forwardRef<any, MapViewProps>(
           minHeight: style?.height || style?.minHeight || 100,
         }}
       >
-        {isLoaded && <MapContext.Provider value={loaded.map}>{children}</MapContext.Provider>}
+        <MapContext.Provider value={isLoaded ? loaded.map : null}>{renderReadyWebMapChildren(children, Camera, isLoaded)}</MapContext.Provider>
       </div>
     );
   }
@@ -483,12 +513,8 @@ export const MapView = forwardRef<any, MapViewProps>(
 MapView.displayName = 'MapView';
 
 // Camera Props interface
-interface CameraProps {
+interface CameraProps extends WebCameraDeclaration {
   ref?: React.Ref<any>;
-  centerCoordinate?: [number, number];
-  zoomLevel?: number;
-  heading?: number;
-  pitch?: number;
   animationDuration?: number;
   animationMode?: string;
   followUserLocation?: boolean;
@@ -502,183 +528,180 @@ interface CameraProps {
 }
 
 // Camera component
-export const Camera = forwardRef<any, CameraProps>(({ centerCoordinate, zoomLevel, heading, pitch, animationDuration = 1000, animationMode, followUserLocation, followZoomLevel, bounds, padding }, ref) => {
-  const map = useContext(MapContext);
-  const geolocateControl = useRef<any | null>(null);
-  const hasInitialized = useRef(false);
-
-  useImperativeHandle(ref, () => ({
-    setCamera: (options: { centerCoordinate?: [number, number]; zoomLevel?: number; heading?: number; pitch?: number; animationDuration?: number }) => {
-      if (!map) return;
-
-      if (options.centerCoordinate && (!isFinite(options.centerCoordinate[0]) || !isFinite(options.centerCoordinate[1]))) {
-        return;
-      }
-
-      map.easeTo(
-        {
-          center: options.centerCoordinate,
-          zoom: options.zoomLevel,
-          bearing: options.heading,
-          pitch: options.pitch,
-          duration: options.animationDuration || 1000,
-        },
-        { _programmatic: true }
-      );
+export const Camera = forwardRef<any, CameraProps>(
+  (
+    {
+      defaultSettings,
+      centerCoordinate: controlledCenter,
+      zoomLevel: controlledZoom,
+      heading: controlledHeading,
+      pitch: controlledPitch,
+      animationDuration = 1000,
+      animationMode,
+      followUserLocation,
+      followZoomLevel,
+      bounds,
+      padding,
     },
+    ref
+  ) => {
+    // Native defaultSettings are initial placement only. Async source updates use
+    // controlled props or the ref, not a later replay of the default fallback.
+    const initialDefaults = useRef(defaultSettings);
+    const { centerCoordinate, zoomLevel, heading, pitch } = resolveWebCameraSettings({
+      defaultSettings: initialDefaults.current,
+      centerCoordinate: controlledCenter,
+      zoomLevel: controlledZoom,
+      heading: controlledHeading,
+      pitch: controlledPitch,
+    });
+    const map = useContext(MapContext);
+    const geolocateControl = useRef<any | null>(null);
+    const initializedMap = useRef<any | null>(null);
+    const [cameraReadyMap, setCameraReadyMap] = useState<any | null>(null);
 
-    /** flyTo supports both array form flyTo([lng, lat], duration) and options-object form */
-    flyTo: (coordinatesOrOptions: any, duration?: number) => {
-      if (!map) return;
+    // This ref exists before map/style load so parent mount effects can queue their
+    // source-specified recenter request instead of losing it through an absent ref.
+    const bridgeRef = useRef<ReturnType<typeof createWebCameraBridge> | null>(null);
+    if (!bridgeRef.current) bridgeRef.current = createWebCameraBridge();
+    useImperativeHandle(
+      ref,
+      () => ({
+        setCamera: bridgeRef.current!.setCamera,
+        flyTo: bridgeRef.current!.flyTo,
+        fitBounds: bridgeRef.current!.fitBounds,
+      }),
+      []
+    );
 
-      if (Array.isArray(coordinatesOrOptions)) {
-        // Native Mapbox Camera API: flyTo([lng, lat], animationDuration)
-        const [lng, lat] = coordinatesOrOptions;
-        if (!isFinite(lng) || !isFinite(lat)) return;
-        map.flyTo({ center: [lng, lat] as [number, number], duration: duration || 1000 }, { _programmatic: true });
-      } else {
-        // Options-object form: flyTo({ center, zoom, ... })
-        const opts = coordinatesOrOptions;
-        if (opts?.center && Array.isArray(opts.center) && (!isFinite(opts.center[0]) || !isFinite(opts.center[1]))) return;
-        map.flyTo(opts, { _programmatic: true });
-      }
-    },
+    // Handle bounds prop (declarative camera fitting)
+    useEffect(() => {
+      if (!map || !bounds) return;
 
-    /** fitBounds(ne, sw, padding?, duration?) — matches native Mapbox Camera API */
-    fitBounds: (ne: [number, number], sw: [number, number], pad?: number | number[], duration?: number) => {
-      if (!map) return;
-
-      const paddingObj = Array.isArray(pad) ? { top: pad[0] ?? 60, right: pad[1] ?? 60, bottom: pad[2] ?? 60, left: pad[3] ?? 60 } : { top: pad ?? 60, right: pad ?? 60, bottom: pad ?? 60, left: pad ?? 60 };
+      const pad = padding ? { top: padding.paddingTop ?? 40, right: padding.paddingRight ?? 40, bottom: padding.paddingBottom ?? 40, left: padding.paddingLeft ?? 40 } : { top: 40, right: 40, bottom: 40, left: 40 };
 
       try {
         map.fitBounds(
           [
-            [sw[0], sw[1]],
-            [ne[0], ne[1]],
+            [bounds.sw[0], bounds.sw[1]],
+            [bounds.ne[0], bounds.ne[1]],
           ],
-          { padding: paddingObj, duration: duration || 1000 },
+          { padding: pad, duration: animationDuration ?? 0 },
           { _programmatic: true }
         );
       } catch {
         // ignore projection errors
       }
-    },
-  }));
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [map, bounds, padding]);
 
-  // Handle bounds prop (declarative camera fitting)
-  useEffect(() => {
-    if (!map || !bounds) return;
+    // Handle centerCoordinate / zoomLevel changes
+    useEffect(() => {
+      if (!map) return;
 
-    const pad = padding ? { top: padding.paddingTop ?? 40, right: padding.paddingRight ?? 40, bottom: padding.paddingBottom ?? 40, left: padding.paddingLeft ?? 40 } : { top: 40, right: 40, bottom: 40, left: 40 };
+      if (centerCoordinate && centerCoordinate.length === 2 && isFinite(centerCoordinate[0]) && isFinite(centerCoordinate[1])) {
+        if (initializedMap.current !== map) {
+          // Passing `bearing: undefined`/`pitch: undefined` into jumpTo still invokes
+          // mapbox-gl's bearing/rotation setters, which crash in _calcMatrices while
+          // the transform's inverse projection matrix is null during initialization.
+          // Only pass keys with real values.
+          const cameraOptions: Record<string, unknown> = { center: centerCoordinate as [number, number] };
+          if (zoomLevel !== undefined) cameraOptions.zoom = zoomLevel;
+          if (heading !== undefined) cameraOptions.bearing = heading;
+          if (pitch !== undefined) cameraOptions.pitch = pitch;
+          const applyInitialCamera = () => {
+            try {
+              map.jumpTo(cameraOptions, { _programmatic: true });
+              initializedMap.current = map;
+              setCameraReadyMap(map);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          if (!applyInitialCamera()) {
+            let rafId: number | undefined;
+            let attempts = 0;
+            const tick = () => {
+              attempts += 1;
+              if (applyInitialCamera() || attempts >= 120) return;
+              rafId = requestAnimationFrame(tick);
+            };
+            rafId = requestAnimationFrame(tick);
+            return () => {
+              if (rafId !== undefined) cancelAnimationFrame(rafId);
+            };
+          }
+          return;
+        }
 
-    try {
-      map.fitBounds(
-        [
-          [bounds.sw[0], bounds.sw[1]],
-          [bounds.ne[0], bounds.ne[1]],
-        ],
-        { padding: pad, duration: animationDuration ?? 0 },
-        { _programmatic: true }
-      );
-    } catch {
-      // ignore projection errors
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [map, bounds, padding]);
-
-  // Handle centerCoordinate / zoomLevel changes
-  useEffect(() => {
-    if (!map) return;
-
-    if (centerCoordinate && centerCoordinate.length === 2 && isFinite(centerCoordinate[0]) && isFinite(centerCoordinate[1])) {
-      if (!hasInitialized.current) {
-        hasInitialized.current = true;
-        // Passing `bearing: undefined`/`pitch: undefined` into jumpTo still invokes
-        // mapbox-gl's bearing/rotation setters, which crash in _calcMatrices while
-        // the transform's inverse projection matrix is null during initialization.
-        // Only pass keys with real values.
-        const cameraOptions: Record<string, unknown> = { center: centerCoordinate as [number, number] };
+        const cameraOptions: Record<string, unknown> = {
+          center: centerCoordinate as [number, number],
+          duration: animationDuration,
+        };
         if (zoomLevel !== undefined) cameraOptions.zoom = zoomLevel;
         if (heading !== undefined) cameraOptions.bearing = heading;
         if (pitch !== undefined) cameraOptions.pitch = pitch;
-        const applyInitialCamera = () => {
-          try {
-            map.jumpTo(cameraOptions, { _programmatic: true });
-            return true;
-          } catch {
-            return false;
-          }
-        };
-        if (!applyInitialCamera()) {
-          let rafId: number | undefined;
-          let attempts = 0;
-          const tick = () => {
-            attempts += 1;
-            if (applyInitialCamera() || attempts >= 120) return;
-            rafId = requestAnimationFrame(tick);
-          };
-          rafId = requestAnimationFrame(tick);
-          return () => {
-            if (rafId !== undefined) cancelAnimationFrame(rafId);
-          };
-        }
-        return;
-      }
 
-      const cameraOptions = {
-        center: centerCoordinate as [number, number],
-        zoom: zoomLevel,
-        bearing: heading,
-        pitch: pitch,
-        duration: animationDuration,
-      };
-
-      try {
-        if (animationMode === 'flyTo') {
-          map.flyTo(cameraOptions, { _programmatic: true });
-        } else {
-          map.easeTo(cameraOptions, { _programmatic: true });
-        }
-      } catch {
-        // Suppress projection-matrix errors during resize/transition
-      }
-    }
-  }, [map, centerCoordinate, zoomLevel, heading, pitch, animationDuration, animationMode]);
-
-  // Handle followUserLocation
-  useEffect(() => {
-    if (!map || !followUserLocation) return;
-
-    let triggerTimeoutId: any;
-
-    if (!geolocateControl.current) {
-      geolocateControl.current = new mapboxgl.GeolocateControl({
-        positionOptions: { enableHighAccuracy: true },
-        trackUserLocation: true,
-        showUserHeading: true,
-      });
-      map.addControl(geolocateControl.current);
-    }
-
-    triggerTimeoutId = setTimeout(() => {
-      geolocateControl.current?.trigger();
-    }, 100);
-
-    return () => {
-      if (triggerTimeoutId) clearTimeout(triggerTimeoutId);
-      if (geolocateControl.current) {
         try {
-          map.removeControl(geolocateControl.current);
+          if (animationMode === 'flyTo') {
+            map.flyTo(cameraOptions, { _programmatic: true });
+          } else {
+            map.easeTo(cameraOptions, { _programmatic: true });
+          }
         } catch {
-          // map may already be destroyed during route transitions
+          // Suppress projection-matrix errors during resize/transition
         }
-        geolocateControl.current = null;
+      } else {
+        // Bounds-only cameras have no default center to initialize first.
+        setCameraReadyMap(map);
       }
-    };
-  }, [map, followUserLocation, followZoomLevel]);
+    }, [map, centerCoordinate, zoomLevel, heading, pitch, animationDuration, animationMode]);
 
-  return null;
-});
+    useEffect(() => {
+      const bridge = bridgeRef.current!;
+      // Default placement may need a later animation-frame retry. Flush source
+      // requests only after it succeeds, so that retry cannot overwrite the latest
+      // incident/command-post recenter. A failed map is never treated as ready.
+      bridge.setMap(cameraReadyMap === map ? map : null);
+      return () => bridge.setMap(null);
+    }, [map, cameraReadyMap]);
+
+    // Handle followUserLocation
+    useEffect(() => {
+      if (!map || !followUserLocation) return;
+
+      let triggerTimeoutId: any;
+
+      if (!geolocateControl.current) {
+        geolocateControl.current = new mapboxgl.GeolocateControl({
+          positionOptions: { enableHighAccuracy: true },
+          trackUserLocation: true,
+          showUserHeading: true,
+        });
+        map.addControl(geolocateControl.current);
+      }
+
+      triggerTimeoutId = setTimeout(() => {
+        geolocateControl.current?.trigger();
+      }, 100);
+
+      return () => {
+        if (triggerTimeoutId) clearTimeout(triggerTimeoutId);
+        if (geolocateControl.current) {
+          try {
+            map.removeControl(geolocateControl.current);
+          } catch {
+            // map may already be destroyed during route transitions
+          }
+          geolocateControl.current = null;
+        }
+      };
+    }, [map, followUserLocation, followZoomLevel]);
+
+    return null;
+  }
+);
 
 Camera.displayName = 'Camera';
 

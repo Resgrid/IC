@@ -1,7 +1,7 @@
 import React from 'react';
 import { render, fireEvent, waitFor } from '@testing-library/react-native';
 import { View, Text } from 'react-native';
-import { Alert } from 'react-native';
+import { Alert, Platform } from 'react-native';
 
 import { CallFilesModal } from '../call-files-modal';
 
@@ -93,6 +93,7 @@ jest.mock('expo-sharing', () => ({
 
 // Mock the API call
 jest.mock('@/api/calls/callFiles', () => ({
+  saveBlobAsFile: jest.fn(() => true),
   getCallAttachmentFile: jest.fn(() =>
     Promise.resolve(new Blob(['test content'], { type: 'application/pdf' }))
   ),
@@ -544,6 +545,21 @@ describe('CallFilesModal', () => {
       await waitFor(() => {
         expect(mockShareAsync).toHaveBeenCalled();
       }, { timeout: 2000 });
+    });
+
+    it('downloads through the browser without a native document directory', async () => {
+      const platform = jest.replaceProperty(Platform, 'OS', 'web');
+      const mockSaveBlobAsFile = require('@/api/calls/callFiles').saveBlobAsFile;
+      mockWriteAsStringAsync.mockClear();
+      const { getByTestId, unmount } = render(<CallFilesModal {...defaultProps} isOpen={true} />);
+      try {
+        fireEvent.press(getByTestId('file-item-file-1'));
+        await waitFor(() => expect(mockSaveBlobAsFile).toHaveBeenCalledWith(expect.any(Blob), expect.any(String)));
+        expect(mockWriteAsStringAsync).not.toHaveBeenCalled();
+      } finally {
+        platform.restore();
+        unmount();
+      }
     });
 
     it('handles download errors gracefully', async () => {

@@ -4,7 +4,9 @@ import * as Sharing from 'expo-sharing';
 import { FileText, Paperclip, Trash2, Upload } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Platform } from 'react-native';
 
+import { saveBlobAsFile } from '@/api/calls/callFiles';
 import { downloadIncidentAttachment } from '@/api/incidentCommand/incidentCommand';
 import { AlertDialog, AlertDialogBackdrop, AlertDialogBody, AlertDialogContent, AlertDialogFooter, AlertDialogHeader } from '@/components/ui/alert-dialog';
 import { Box } from '@/components/ui/box';
@@ -64,6 +66,14 @@ export const IncidentFilesSection: React.FC<IncidentFilesSectionProps> = ({ atta
       setOpeningId(attachment.IncidentAttachmentId);
       try {
         const blob = await downloadIncidentAttachment(attachment.IncidentAttachmentId);
+        const fileName = sanitizeFileName(attachment.FileName);
+        if (Platform.OS === 'web') {
+          saveBlobAsFile(blob, fileName);
+          return;
+        }
+        if (!documentDirectory) {
+          throw new Error('Document directory is unavailable');
+        }
         const base64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onloadend = () => resolve(String(reader.result).split(',')[1] ?? '');
@@ -72,7 +82,7 @@ export const IncidentFilesSection: React.FC<IncidentFilesSectionProps> = ({ atta
         });
         // FileName is server-stored data — reduce it to a basename so a value containing path
         // separators or ".." segments can never write outside documentDirectory.
-        const fileUri = `${documentDirectory}${sanitizeFileName(attachment.FileName)}`;
+        const fileUri = `${documentDirectory}${fileName}`;
         await writeAsStringAsync(fileUri, base64, { encoding: EncodingType.Base64 });
         if (await Sharing.isAvailableAsync()) {
           await Sharing.shareAsync(fileUri, { mimeType: attachment.ContentType || 'application/octet-stream', dialogTitle: attachment.FileName });

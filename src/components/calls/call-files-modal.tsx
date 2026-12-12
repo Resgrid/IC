@@ -5,10 +5,10 @@ import * as Sharing from 'expo-sharing';
 import { Download, File, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Pressable, useColorScheme } from 'react-native';
+import { Alert, Platform, Pressable, useColorScheme } from 'react-native';
 import { ScrollView } from 'react-native';
 
-import { getCallAttachmentFile } from '@/api/calls/callFiles';
+import { getCallAttachmentFile, saveBlobAsFile } from '@/api/calls/callFiles';
 import { Box } from '@/components/ui/box';
 import { Button } from '@/components/ui/button';
 import { Heading } from '@/components/ui/heading';
@@ -114,34 +114,32 @@ export const CallFilesModal: React.FC<CallFilesModalProps> = ({ isOpen, onClose,
       // Create a temporary file. The name is server-stored data — reduce it to a basename so a
       // value containing path separators or ".." segments can never write outside documentDirectory.
       const fileName = sanitizeFileName(file.FileName || file.Name, `file_${file.Id}`);
+      const blob = await getCallAttachmentFile(file.Url, {
+        onEvent: (event) => {
+          if (event.type === 'progress' && event.progress !== undefined) {
+            setDownloadingFiles((prev) => ({ ...prev, [file.Id]: event.progress! }));
+          }
+        },
+      });
+
+      if (Platform.OS === 'web') {
+        saveBlobAsFile(blob, fileName);
+        return;
+      }
+
       if (!documentDirectory) {
         throw new Error('Document directory is unavailable');
       }
       const fileUri = `${documentDirectory}${fileName}`;
-
-      // Convert blob to base64 in a scoped block so the blob reference
-      // is released as soon as conversion completes
-      const base64Data = await (async () => {
-        const blob = await getCallAttachmentFile(file.Url!, {
-          onEvent: (event) => {
-            if (event.type === 'progress' && event.progress !== undefined) {
-              setDownloadingFiles((prev) => ({ ...prev, [file.Id]: event.progress! }));
-            }
-          },
-        });
-
-        return new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const result = reader.result as string;
-            // Remove data URL prefix if present
-            const base64 = result.split(',')[1] || result;
-            resolve(base64);
-          };
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
-      })();
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = reader.result as string;
+          resolve(result.split(',')[1] || result);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
 
       // Write file to device
       await writeAsStringAsync(fileUri, base64Data, {
@@ -157,15 +155,10 @@ export const CallFilesModal: React.FC<CallFilesModalProps> = ({ isOpen, onClose,
       } else {
         Alert.alert(t('calls.files.share_error'), 'Sharing is not available on this device');
       }
-
-      setDownloadingFiles((prev) => {
-        const newState = { ...prev };
-        delete newState[file.Id];
-        return newState;
-      });
     } catch (error) {
       console.error('Error downloading file:', error);
       Alert.alert(t('calls.files.open_error'), error instanceof Error ? error.message : 'Unknown error occurred');
+    } finally {
       setDownloadingFiles((prev) => {
         const newState = { ...prev };
         delete newState[file.Id];
